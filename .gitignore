@@ -1,8 +1,21 @@
- 
 *.sql
+!/migrations/003_cfdi_pac_persistencia.sql
 .env
 __pycache__/
 *.pyc
 static/uploads/
-static/logos/ 
+static/logos/
 .venv/
+/private_cfdi_3n7/
+/private_caja_lab_3o5a/
+/docs/cierre_operativo/mariadb/
+.worktrees/
+*.bak
+*.log
+*.key
+*.cer
+*.pfx
+*.pem
+requirements_nuevo.txt
+app.py *.py
+app2 *.py
