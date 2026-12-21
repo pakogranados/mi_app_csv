@@ -1,4 +1,4 @@
-"""
+﻿"""
     app.py - Aplicación Flask para un sistema ERP básico.
     Incluye autenticación de usuarios, control de inventario y registro de compras.
 """
@@ -46,6 +46,10 @@ load_dotenv()
 # ===== CREAR LA APP DE FLASK =====
 app = Flask(__name__)
 app.config.from_object(Config)
+app.config['AUTOFACTURACION_HABILITADA'] = False
+
+from routes.documentacion_tecnica import bp as documentacion_tecnica_bp
+app.register_blueprint(documentacion_tecnica_bp)
 
 # mysql = MySQL(app)
 
@@ -1059,11 +1063,152 @@ def caja_vaciar():
 
 from decimal import Decimal
 
+@app.route('/admin/sucursal-fiscal', methods=['GET', 'POST'])
+@require_login
+def admin_sucursal_fiscal():
+    from secrets import token_urlsafe, compare_digest
+    from itsdangerous import URLSafeTimedSerializer, BadData
+    from services.caja_sucursal_admin import registrar_sucursal
+    if session.get('rol') != 'admin':
+        return 'SUCURSAL_ADMIN_NO_AUTORIZADO', 403
+    firma = URLSafeTimedSerializer(app.secret_key, salt='sucursal-fiscal-formulario-v1')
+    if request.method == 'GET':
+        session.setdefault('sucursal_csrf', token_urlsafe(32))
+        return render_template('admin/sucursal_fiscal_propuesta.html',
+                               sucursal_csrf=session['sucursal_csrf'],
+                               sucursal_contexto=firma.dumps(dict(
+                                   empresa_id=g.empresa_id, usuario_id=g.usuario_id,
+                                   csrf=session['sucursal_csrf'])))
+    token = session.get('sucursal_csrf')
+    if (len(request.form.getlist('csrf_token')) != 1 or not token
+            or not compare_digest(token, request.form.get('csrf_token', ''))):
+        return 'CSRF_INVALIDO', 400
+    try:
+        if len(request.form.getlist('sucursal_contexto')) != 1:
+            raise BadData('Contexto ausente o duplicado')
+        contexto_formulario = firma.loads(request.form['sucursal_contexto'], max_age=3600)
+    except BadData:
+        return 'SUCURSAL_FORMULARIO_INVALIDO', 400
+    if contexto_formulario != dict(empresa_id=g.empresa_id, usuario_id=g.usuario_id,
+                                  csrf=token):
+        return 'SUCURSAL_CONTEXTO_CAMBIADO', 403
+    if any(k in request.form for k in ('empresa_id', 'usuario_id', 'sucursal_id')):
+        return 'IDENTIDAD_DESDE_CLIENTE_NO_ADMITIDA', 400
+    db = conexion_db()
+    cur = db.cursor()
+    try:
+        registrar_sucursal(cur, dict(autenticado=True, empresa_id=g.empresa_id,
+                                    usuario_id=g.usuario_id), request.form)
+        db.commit()
+        return 'Sucursal acreditada. Emision CFDI desactivada.', 201
+    except ValueError as error:
+        db.rollback()
+        return str(error), 403 if str(error) == 'SUCURSAL_ADMIN_NO_AUTORIZADO' else 400
+    except Exception as error:
+        db.rollback()
+        codigo = getattr(error, 'errno', None)
+        if codigo is None and error.args:
+            codigo = error.args[0]
+        if codigo == 1062:
+            return 'SUCURSAL_YA_REGISTRADA_INMUTABLE', 409
+        if codigo == 1146:
+            return 'SUCURSAL_INSTALACION_PENDIENTE', 503
+        raise
+    finally:
+        cur.close()
+        db.close()
+
+
+def _guardar_fiscal_caja(cur, empresa_id, usuario_id, venta_id, carrito,
+                         partidas, total, datos_pago, flujo, totales=None):
+    """Captura en la transaccion del cobro; el propietario decide el rollback."""
+    from datetime import timezone
+    from services.caja_fiscal_integracion import (
+        preparar_integracion_fiscal, preparar_en_transaccion)
+    from services.caja_fiscal_repository import CajaFiscalRepository
+
+    from services.caja_fiscal_capture import (completar_captura_operativa,
+        completar_fecha_y_pago)
+
+    encabezado = dict(id=venta_id, empresa_id=empresa_id, total=total,
+                      estado='pagada', cancelada=False)
+    from services.caja_sucursal_admin import leer_sucursal_venta_nueva
+    sucursal_id = leer_sucursal_venta_nueva(cur, empresa_id)
+    if sucursal_id is not None:
+        encabezado['sucursal_id'] = sucursal_id
+    from services.caja_timezone import resolver_zona_caja
+    zona = resolver_zona_caja(app.config, empresa_id)
+    # Leer exclusivamente la fecha efectiva de esta venta nueva.
+    cur.execute("SELECT fecha FROM caja_ventas "
+                "WHERE id = %s AND empresa_id = %s", (venta_id, empresa_id))
+    venta = cur.fetchone()
+    encabezado, datos_pago = completar_fecha_y_pago(
+        encabezado, datos_pago, fecha_venta=venta[0] if venta else None,
+        zona_configurada=zona if venta else None)
+    partidas_operativas = partidas
+    encabezado, partidas = completar_captura_operativa(
+        encabezado, carrito, partidas, totales, flujo=flujo)
+    if flujo == '/caja/pagar':
+        # Conservar el descuento y la base ya calculados por esta ruta.
+        for partida, operativa in zip(partidas, partidas_operativas):
+            partida['descuento'] = operativa['descuento']
+            partida['base'] = operativa['base']
+        encabezado['descuento'] = sum(p['descuento'] for p in partidas)
+    from services.mercancia_fiscal import capturar_clasificacion_venta
+    partidas = capturar_clasificacion_venta(cur, empresa_id, partidas)
+    preparado = preparar_integracion_fiscal(
+        empresa_id, venta_id, encabezado,
+        carrito, partidas, datos_pago, flujo=flujo,
+        fecha_captura=datetime.now(timezone.utc),
+        actor=dict(usuario_id=usuario_id),
+        correlacion=f'caja_sys:{empresa_id}:{venta_id}')
+    if not preparado['ok']:
+        raise RuntimeError('No se pudo preparar la evidencia fiscal')
+    resultado = preparar_en_transaccion(preparado['plan'], CajaFiscalRepository(cur))
+    if not resultado['ok']:
+        raise RuntimeError('No se pudo persistir la evidencia fiscal')
+    from services.fiscal_ticket_service import persistir_ticket_desde_evidencia
+    # Sin verificador SAT confiable el servicio omite el ticket; la venta sigue.
+    # Los errores de persistencia se propagan al rollback del cobro.
+    persistir_ticket_desde_evidencia(
+        resultado['plan'], empresa_id, venta_id, cur)
+
+
+def _autofacturacion_caja(empresa_id):
+    """Puerto inerte por defecto; sin importaciones ni conexiones adicionales."""
+    if app.config.get('AUTOFACTURACION_HABILITADA') is not True:
+        return None
+    from services.autofacturacion_cierre10g import CoordinadorPrivado, AdaptadorCierre
+    coordinador = app.extensions.get('autofacturacion_caja', {}).get(empresa_id)
+    if (not isinstance(coordinador, CoordinadorPrivado)
+            or not isinstance(coordinador.a, AdaptadorCierre)
+            or coordinador.a.formato.politica.empresa != empresa_id):
+        raise RuntimeError('Autofacturacion sin configuracion autorizada')
+    return coordinador
+
+
+def _confirmar_cobro_caja(conn, cur, empresa_id, venta_id):
+    coordinador = _autofacturacion_caja(empresa_id)
+    if coordinador is None:
+        conn.commit()
+        return
+    # Venta, detalle y evidencia ya escritos con este cursor, sin COMMIT previo.
+    resultado = coordinador.confirmar(conn, cur, str(venta_id), lambda cursor: None)
+    if resultado['codigo'] == 'TRANSACCION_ABORTADA_REVISAR':
+        raise RuntimeError('Autofacturacion: transaccion abortada')
+    if resultado['codigo'] == 'COMMIT_INCIERTO':
+        raise RuntimeError('Autofacturacion: confirmar resultado antes de recobrar')
+    # Los estados de entrega no autorizan reenvios ni exponen secretos por HTTP.
+
+
 @app.post("/caja_cobrar")
 @require_login
 def caja_cobrar():
+    from services.caja_timezone import fecha_caja_nueva
     eid = g.empresa_id
     uid = g.usuario_id
+    if type(eid) is not int or eid <= 0:
+        return "Empresa de sesion invalida", 403
 
     carrito = session.get("carrito", [])
     aplica_iva = session.get("caja_aplica_iva", True)
@@ -1097,6 +1242,8 @@ def caja_cobrar():
     cur = None
     try:
         conn = conexion_db()
+        if conn.autocommit:
+            raise RuntimeError("El cobro requiere autocommit desactivado")
         cur = conn.cursor()
 
         # Encabezado (incluye empresa)
@@ -1112,12 +1259,13 @@ def caja_cobrar():
         cur.execute(
             """
             INSERT INTO caja_ventas (fecha, usuario_id, total, empresa_id, turno_id)
-            VALUES (NOW(), %s, %s, %s, %s)
+            VALUES (COALESCE(%s, NOW()), %s, %s, %s, %s)
             """,
-            (uid, total, eid, turno_id)
+            (fecha_caja_nueva(app.config, eid), uid, total, eid, turno_id)
         )
         venta_id = cur.lastrowid
 
+        partidas_fiscales = []
         # Detalle (incluye empresa)
         for r in carrito:
             mercancia_id = r.get("id") or r.get("mercancia_id")
@@ -1150,8 +1298,24 @@ def caja_cobrar():
                 (venta_id, mercancia_id, cant, pu, subtotal, eid)
             )
 
-        conn.commit()
+            partidas_fiscales.append(dict(
+                id=cur.lastrowid, empresa_id=eid, venta_id=venta_id,
+                mercancia_id=mercancia_id, cantidad=cant,
+                precio_unitario=pu, subtotal=(cant * pu).quantize(Decimal("0.01")),
+                descuento=desc, base=subtotal))
 
+        _guardar_fiscal_caja(cur, eid, uid, venta_id, carrito,
+            partidas_fiscales, total,
+            {k: request.form[k] for k in
+             ('forma_pago', 'metodo_pago', 'moneda', 'monto_cobrado', 'tipo_cambio')
+             if k in request.form},
+            '/caja_cobrar', totals)
+        _confirmar_cobro_caja(conn, cur, eid, venta_id)
+
+    except Exception:
+        if conn is not None:
+            conn.rollback()
+        raise
     finally:
         try:
             if cur: cur.close()
@@ -1225,50 +1389,138 @@ def caja_hold_resume(hold_id):
 @app.post("/caja/pagar")
 @require_login
 def caja_pagar():
+    from services.caja_timezone import fecha_caja_nueva
+    from flask import request
+    from decimal import InvalidOperation
+
+    empresa_id = session.get("empresa_id")
+    if type(empresa_id) is not int or empresa_id <= 0:
+        return "Empresa de sesion invalida", 403
+
     carrito = session.get("carrito", [])
     aplica_iva = session.get("caja_aplica_iva", True)
-    totals = _totales(carrito, aplica_iva)
 
     if not carrito:
         return redirect(url_for("caja"))
 
+    # Resolver ambos contratos una sola vez, sin defaults que oculten datos.
+    normalizado = []
+    try:
+        if not isinstance(carrito, list):
+            raise ValueError('Carrito invalido')
+        for original in carrito:
+            if not isinstance(original, dict):
+                raise ValueError('Partida invalida')
+            item = dict(original)
+            for canonica, alias in (('cant', 'cantidad'), ('pu', 'precio')):
+                valores = [Decimal(str(item[k])) for k in (canonica, alias) if k in item]
+                if not valores or any(not v.is_finite() for v in valores):
+                    raise ValueError('Cantidad o precio invalido')
+                if any(v != valores[0] for v in valores):
+                    raise ValueError('Cantidad o precio contradictorio')
+                item[canonica] = valores[0]
+                item.pop(alias, None)
+            if item['cant'] <= 0 or item['pu'] < 0:
+                raise ValueError('Cantidad o precio fuera de rango')
+            for clave in ('desc', 'iva'):
+                valor = Decimal(str(item.get(clave, 0)))
+                if not valor.is_finite() or valor < 0:
+                    raise ValueError('Descuento o impuesto invalido')
+                item[clave] = valor
+            normalizado.append(item)
+    except (InvalidOperation, ValueError, TypeError):
+        return "Carrito ambiguo o invalido", 400
+    carrito = normalizado
+    totals = _totales(carrito, aplica_iva)
+
     conn = conexion_db()
-    cur = conn.cursor()
+    cur = None
+    try:
+        if conn.autocommit:
+            raise RuntimeError("El cobro requiere autocommit desactivado")
+        cur = conn.cursor()
 
-    # 1) Guardar encabezado de la venta
-    usuario_id = session.get("usuario_id")  # si lo tienes, si no, pon NULL
-    cur.execute(
-        "INSERT INTO caja_ventas (fecha, usuario_id, total) VALUES (NOW(), %s, %s)",
-        (usuario_id, totals["total"])
-    )
-    venta_id = cur.lastrowid   # este es tu folio consecutivo
+        # Mismo contexto operativo que caja_cobrar: usuario, empresa y turno abierto.
+        usuario_id = session.get("usuario_id")
+        cur.execute("""
+            SELECT id FROM turnos
+            WHERE usuario_id = %s AND empresa_id = %s AND estado = 'abierto'
+            LIMIT 1
+        """, (usuario_id, empresa_id))
+        turno_row = cur.fetchone()
+        turno_id = turno_row[0] if turno_row else None
+        if type(turno_id) is not int or turno_id <= 0:
+            return "Se requiere un turno abierto valido", 409
 
-    # 2) Guardar detalle
-    for item in carrito:
-        # Ajusta las claves según tu estructura real de carrito
-        mercancia_id = item["id"]
-        cantidad = item.get("cantidad", 1)
-        precio = item["precio"]
-        subtotal = cantidad * precio
-
+        # 1) Guardar encabezado de la venta
         cur.execute(
-            """
-            INSERT INTO caja_ventas_detalle
-            (venta_id, mercancia_id, cantidad, precio_unitario, subtotal)
-            VALUES (%s, %s, %s, %s, %s)
-            """,
-            (venta_id, mercancia_id, cantidad, precio, subtotal)
+            "INSERT INTO caja_ventas (fecha, usuario_id, total, empresa_id, turno_id) VALUES (COALESCE(%s, NOW()), %s, %s, %s, %s)",
+            (fecha_caja_nueva(app.config, empresa_id), usuario_id, totals["total"], empresa_id, turno_id)
         )
+        venta_id = cur.lastrowid   # este es tu folio consecutivo
 
-    conn.commit()
-    cur.close()
-    conn.close()
+        partidas_fiscales = []
+        # 2) Guardar detalle
+        for item in carrito:
+            mercancia_id = item["id"]
+            cantidad = item["cant"]
+            precio = item["pu"]
+            bruto = cantidad * precio
+            subtotal = max(bruto - item['desc'], Decimal('0'))
+            descuento = bruto - subtotal
+
+            cur.execute(
+                """
+                INSERT INTO caja_ventas_detalle
+                (venta_id, mercancia_id, cantidad, precio_unitario, subtotal, empresa_id)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                (venta_id, mercancia_id, cantidad, precio, subtotal, empresa_id)
+            )
+
+            partidas_fiscales.append(dict(
+                id=cur.lastrowid, empresa_id=empresa_id, venta_id=venta_id,
+                mercancia_id=mercancia_id, cantidad=cantidad,
+                precio_unitario=precio, subtotal=bruto,
+                descuento=descuento, base=subtotal))
+
+        # El contrato de evidencia de /caja/pagar usa cantidad/precio.
+        carrito_fiscal = [dict({k: v for k, v in item.items()
+                               if k not in ('cant', 'pu', 'desc')},
+                              cantidad=item['cant'], precio=item['pu'])
+                          for item in carrito]
+        _guardar_fiscal_caja(cur, empresa_id, usuario_id, venta_id, carrito_fiscal,
+            partidas_fiscales, totals["total"],
+            {k: request.form[k] for k in ('forma_pago', 'metodo_pago', 'moneda',
+                                          'monto_cobrado', 'tipo_cambio')
+             if k in request.form}, '/caja/pagar', totals)
+        _confirmar_cobro_caja(conn, cur, empresa_id, venta_id)
+
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        try:
+            if cur is not None:
+                cur.close()
+        finally:
+            conn.close()
 
     # 3) Vaciar carrito para la siguiente venta
     session["carrito"] = []
 
     # 4) Mostrar ticket o regresar a caja mostrando el folio
     return redirect(url_for("caja_ticket", venta_id=venta_id))
+
+@app.route("/caja/ventas/<int:venta_id>/factura", methods=['GET', 'POST'])
+@require_login
+def caja_solicitar_factura(venta_id):
+    """Consulta o reserva posterior al cobro, sin transporte PAC."""
+    if app.config.get('AUTOFACTURACION_HABILITADA') is not True:
+        return jsonify(ok=False, mensaje='Autofacturacion deshabilitada'), 403
+    from services.caja_factura_http import responder_factura
+    return responder_factura(venta_id, conexion_db)
+
 
 @app.get("/caja/ticket/<int:venta_id>")
 @require_login
@@ -1321,7 +1573,9 @@ def caja_ticket(venta_id):
         venta=venta,
         detalle=detalle,
         cobro=cobro,
-        cambio=cambio
+        cambio=cambio,
+        autofacturacion_habilitada=(
+            app.config.get('AUTOFACTURACION_HABILITADA') is True)
     )
 
 @app.get("/caja/historial")
@@ -4722,112 +4976,168 @@ def crear_mensaje_bienvenida_completo(cursor, empresa_id, usuario_id, area):
         tipo='bienvenida',
         importante=1
     )
-
 # =============================================
 # SISTEMA DE NOTIFICACIONES WHATSAPP - TWILIO
-# Agregar a app.py
 # =============================================
-#
-# INSTALACIÓN: pip install twilio --break-system-packages
-#
-# CONFIGURACIÓN EN .env o config:
-# TWILIO_ACCOUNT_SID=tu_account_sid
-# TWILIO_AUTH_TOKEN=tu_auth_token
-# TWILIO_WHATSAPP_FROM=whatsapp:+14155238886  (número sandbox o aprobado)
-#
+# Variables en el .env del ERP (mismas credenciales que CAJASYS):
+#   TWILIO_ACCOUNT_SID=ACxxxxxxxx
+#   TWILIO_AUTH_TOKEN=xxxxxxxx
+#   TWILIO_WHATSAPP_FROM=whatsapp:+14155238886
+#   ERP_URL=https://fcogranados.pythonanywhere.com   (opcional, agrega liga en el mensaje)
+# Acepta TWILIO_SID / TWILIO_TOKEN como respaldo (nombres usados en CAJASYS).
+# Todo envío queda registrado en la tabla whatsapp_log.
 # =============================================
 
-#from twilio.rest import Client
-#import os
-
-# Configuración Twilio (agregar a tu config)
-TWILIO_ACCOUNT_SID = os.environ.get('TWILIO_ACCOUNT_SID', '')
-TWILIO_AUTH_TOKEN = os.environ.get('TWILIO_AUTH_TOKEN', '')
-TWILIO_WHATSAPP_FROM = os.environ.get('TWILIO_WHATSAPP_FROM', 'whatsapp:+14155238886')
-
-# Flag para activar/desactivar WhatsApp
-WHATSAPP_ENABLED = bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN)
+ROLES_B2B_VALIDOS = ('supervisor', 'ventas', 'cxc', 'cxp', 'almacen', 'reparto')
 
 
-def enviar_whatsapp(telefono, mensaje):
+def _twilio_config():
+    """Lee credenciales al momento del envío (no al importar), para que un Reload tome el .env actualizado."""
+    sid = (os.environ.get('TWILIO_ACCOUNT_SID') or os.environ.get('TWILIO_SID') or '').strip()
+    token = (os.environ.get('TWILIO_AUTH_TOKEN') or os.environ.get('TWILIO_TOKEN') or '').strip()
+    remitente = (os.environ.get('TWILIO_WHATSAPP_FROM') or 'whatsapp:+14155238886').strip()
+    if not remitente.startswith('whatsapp:'):
+        remitente = 'whatsapp:' + remitente
+    return sid, token, remitente
+
+
+def whatsapp_habilitado():
+    sid, token, _ = _twilio_config()
+    return bool(sid and token)
+
+
+# Compatibilidad con plantillas/código que aún lean la constante
+WHATSAPP_ENABLED = whatsapp_habilitado()
+
+
+def normalizar_telefono_whatsapp(telefono):
     """
-    Envía mensaje de WhatsApp usando Twilio.
-    Retorna True si se envió correctamente.
+    Devuelve 'whatsapp:+521XXXXXXXXXX' para celulares de México o None si no es válido.
+    WhatsApp registra los celulares mexicanos con el '1' después del 52 (+521...);
+    sin ese '1' Twilio no reconoce al participante del Sandbox (error 63015).
     """
-    if not WHATSAPP_ENABLED:
-        print(f"⚠️ WhatsApp deshabilitado. Mensaje no enviado a {telefono}")
-        return False
-    
-    if not telefono:
-        return False
-    
-    # Limpiar y formatear número
-    telefono_limpio = ''.join(filter(str.isdigit, str(telefono)))
-    
-    # Agregar código de país si no lo tiene (México por defecto)
-    if len(telefono_limpio) == 10:
-        telefono_limpio = '52' + telefono_limpio
-    
-    telefono_whatsapp = f'whatsapp:+{telefono_limpio}'
-    
+    digitos = ''.join(c for c in str(telefono or '') if c.isdigit())
+    if len(digitos) == 10:
+        digitos = '521' + digitos
+    elif len(digitos) == 12 and digitos.startswith('52'):
+        digitos = '521' + digitos[2:]
+    if len(digitos) < 11 or len(digitos) > 15:
+        return None
+    return 'whatsapp:+' + digitos
+
+
+def _registrar_log_whatsapp(empresa_id, alerta_id, usuario_id, telefono, mensaje, resultado):
     try:
-        client = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
-        
-        message = client.messages.create(
-            from_=TWILIO_WHATSAPP_FROM,
-            body=mensaje,
-            to=telefono_whatsapp
-        )
-        
-        print(f"✅ WhatsApp enviado a {telefono_whatsapp}: {message.sid}")
-        return True
-        
+        db = conexion_db()
+        cursor = db.cursor()
+        cursor.execute("""
+            INSERT INTO whatsapp_log
+            (empresa_id, alerta_id, usuario_id, telefono, mensaje, twilio_sid, estado, error_codigo, error_mensaje)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """, (empresa_id, alerta_id, usuario_id, str(telefono or '')[:30], mensaje,
+              resultado.get('sid'), resultado.get('estado') or 'error',
+              resultado.get('error_codigo'), (resultado.get('error_mensaje') or '')[:500] or None))
+        db.commit()
+        cursor.close()
+        db.close()
     except Exception as e:
-        print(f"❌ Error enviando WhatsApp a {telefono_whatsapp}: {e}")
-        return False
+        print(f"⚠️ No se pudo registrar whatsapp_log: {e}")
+
+
+def enviar_whatsapp(telefono, mensaje, empresa_id=None, alerta_id=None, usuario_id=None):
+    """
+    Envía un WhatsApp por Twilio y registra el resultado en whatsapp_log.
+    Retorna dict: exito, sid, estado, error_codigo, error_mensaje, destino.
+    """
+    resultado = {'exito': False, 'sid': None, 'estado': None,
+                 'error_codigo': None, 'error_mensaje': None, 'destino': None}
+    mensaje = (mensaje or '')[:1500]
+
+    sid, token, remitente = _twilio_config()
+    if not (sid and token):
+        resultado['estado'] = 'deshabilitado'
+        resultado['error_mensaje'] = 'Faltan TWILIO_ACCOUNT_SID y TWILIO_AUTH_TOKEN en el .env del ERP'
+        print(f"⚠️ WhatsApp deshabilitado. No se envió a {telefono}")
+        return resultado
+
+    destino = normalizar_telefono_whatsapp(telefono)
+    if not destino:
+        resultado['estado'] = 'telefono_invalido'
+        resultado['error_mensaje'] = f'Teléfono inválido: {telefono}'
+        _registrar_log_whatsapp(empresa_id, alerta_id, usuario_id, telefono, mensaje, resultado)
+        return resultado
+    resultado['destino'] = destino
+
+    try:
+        from twilio.rest import Client
+        from twilio.http.http_client import TwilioHttpClient
+        from twilio.base.exceptions import TwilioRestException
+    except ImportError:
+        resultado['estado'] = 'sin_libreria'
+        resultado['error_mensaje'] = 'Falta la librería twilio. Ejecuta: pip install twilio'
+        _registrar_log_whatsapp(empresa_id, alerta_id, usuario_id, destino, mensaje, resultado)
+        return resultado
+
+    try:
+        client = Client(sid, token, http_client=TwilioHttpClient(timeout=10))
+        msg = client.messages.create(from_=remitente, body=mensaje, to=destino)
+        resultado['exito'] = True
+        resultado['sid'] = msg.sid
+        resultado['estado'] = msg.status or 'queued'
+        if msg.error_code:
+            resultado['error_codigo'] = str(msg.error_code)
+            resultado['error_mensaje'] = msg.error_message
+        print(f"✅ WhatsApp aceptado por Twilio → {destino} | {msg.sid} | {msg.status}")
+    except TwilioRestException as e:
+        resultado['estado'] = 'rechazado'
+        resultado['error_codigo'] = str(e.code) if e.code else None
+        resultado['error_mensaje'] = str(e.msg)
+        print(f"❌ Twilio rechazó envío a {destino}: {e.code} {e.msg}")
+    except Exception as e:
+        resultado['estado'] = 'error'
+        resultado['error_mensaje'] = str(e)
+        print(f"❌ Error enviando WhatsApp a {destino}: {e}")
+
+    _registrar_log_whatsapp(empresa_id, alerta_id, usuario_id, destino, mensaje, resultado)
+    return resultado
 
 
 def obtener_telefonos_rol(empresa_id, rol):
-    """
-    Obtiene los teléfonos de usuarios con un rol específico que tengan notificaciones activas.
-    """
+    """Usuarios activos con el rol B2B indicado y notificación WhatsApp activa."""
+    if rol not in ROLES_B2B_VALIDOS:
+        print(f"⚠️ Rol B2B inválido para WhatsApp: {rol}")
+        return []
+
     db = conexion_db()
     cursor = db.cursor(dictionary=True)
-    
-    rol_columna = f'es_{rol}'
-    
     cursor.execute(f"""
-        SELECT u.nombre, r.telefono_whatsapp
+        SELECT u.id AS usuario_id, u.nombre, r.telefono_whatsapp
         FROM roles_b2b_empresa r
         JOIN usuarios u ON u.id = r.usuario_id
-        WHERE r.empresa_id = %s 
-          AND r.{rol_columna} = 1 
+        WHERE r.empresa_id = %s
+          AND r.es_{rol} = 1
           AND r.notificar_whatsapp = 1
           AND r.telefono_whatsapp IS NOT NULL
           AND r.telefono_whatsapp != ''
           AND r.activo = 1
+        GROUP BY u.id, u.nombre, r.telefono_whatsapp
     """, (empresa_id,))
-    
     usuarios = cursor.fetchall()
     cursor.close()
     db.close()
-    
     return usuarios
 
 
-def notificar_rol_whatsapp(empresa_id, rol, mensaje):
-    """
-    Envía notificación WhatsApp a todos los usuarios con un rol específico.
-    Retorna cantidad de mensajes enviados.
-    """
-    usuarios = obtener_telefonos_rol(empresa_id, rol)
+def notificar_rol_whatsapp(empresa_id, rol, mensaje, alerta_id=None):
+    """Envía a todos los usuarios del rol. Retorna cuántos fueron aceptados por Twilio."""
     enviados = 0
-    
-    for usuario in usuarios:
-        mensaje_personalizado = f"Hola {usuario['nombre']},\n\n{mensaje}"
-        if enviar_whatsapp(usuario['telefono_whatsapp'], mensaje_personalizado):
+    for usuario in obtener_telefonos_rol(empresa_id, rol):
+        texto = f"Hola {usuario['nombre']},\n\n{mensaje}"
+        r = enviar_whatsapp(usuario['telefono_whatsapp'], texto,
+                            empresa_id=empresa_id, alerta_id=alerta_id,
+                            usuario_id=usuario['usuario_id'])
+        if r['exito']:
             enviados += 1
-    
     return enviados
 
 
@@ -4835,85 +5145,40 @@ def registrar_whatsapp_enviado(alerta_id):
     """Marca una alerta como notificada por WhatsApp."""
     db = conexion_db()
     cursor = db.cursor()
-    
     cursor.execute("""
-        UPDATE alertas_b2b 
+        UPDATE alertas_b2b
         SET whatsapp_enviado = 1, whatsapp_fecha = NOW()
         WHERE id = %s
     """, (alerta_id,))
-    
     db.commit()
     cursor.close()
     db.close()
 
 
 # =============================================
-# FUNCIÓN MEJORADA DE CREAR ALERTA CON WHATSAPP
-# =============================================
-# Reemplaza tu función crear_alerta_b2b existente con esta:
-
-def crear_alerta_b2b(empresa_id, rol_destino, tipo, titulo, mensaje, referencia_tipo=None, referencia_id=None, usuario_id=None, enviar_whatsapp_notif=True):
-    """
-    Crea una alerta B2B y opcionalmente envía notificación por WhatsApp.
-    """
-    db = conexion_db()
-    cursor = db.cursor(dictionary=True)
-    
-    try:
-        cursor.execute("""
-            INSERT INTO alertas_b2b 
-            (empresa_id, usuario_id, rol_destino, tipo, titulo, mensaje, referencia_tipo, referencia_id)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-        """, (empresa_id, usuario_id, rol_destino, tipo, titulo, mensaje, referencia_tipo, referencia_id))
-        
-        alerta_id = cursor.lastrowid
-        db.commit()
-        
-        # Enviar WhatsApp si está habilitado
-        if enviar_whatsapp_notif and WHATSAPP_ENABLED:
-            mensaje_whatsapp = f"🔔 *{titulo}*\n\n{mensaje}\n\n📱 Revisa el sistema para más detalles."
-            enviados = notificar_rol_whatsapp(empresa_id, rol_destino, mensaje_whatsapp)
-            
-            if enviados > 0:
-                registrar_whatsapp_enviado(alerta_id)
-                print(f"📱 WhatsApp enviado a {enviados} usuario(s) con rol {rol_destino}")
-        
-        cursor.close()
-        db.close()
-        return alerta_id
-        
-    except Exception as e:
-        print(f"Error creando alerta: {e}")
-        db.rollback()
-        cursor.close()
-        db.close()
-        return None
-
-
-# =============================================
-# MENSAJES PREDEFINIDOS POR TIPO DE ALERTA
+# MENSAJES PREDEFINIDOS POR TIPO DE EVENTO
 # =============================================
 
 MENSAJES_WHATSAPP = {
     'orden_compra_nueva': {
         'titulo': '📦 Nueva Orden de Compra',
-        'plantilla': 'Se ha generado la orden {folio} por ${total:.2f}.\nRequiere tu aprobación.'
+        'plantilla': 'Se generó la orden {folio} por ${total:,.2f}.\nRequiere tu aprobación.'
     },
     'orden_compra_enviada': {
         'titulo': '📤 Orden Enviada',
-        'plantilla': 'La orden {folio} ha sido enviada al proveedor.\nTotal: ${total:.2f}'
+        'plantilla': 'La orden {folio} fue enviada al proveedor.\nTotal: ${total:,.2f}'
     },
     'pedido_recibido': {
         'titulo': '📥 Nuevo Pedido',
-        'plantilla': 'Has recibido un nuevo pedido de {cliente}.\nOrden: {folio}\nTotal: ${total:.2f}'
+        'plantilla': 'Recibiste un pedido de {cliente}.\nOrden: {folio}\nTotal: ${total:,.2f}'
     },
     'factura_emitida': {
         'titulo': '📄 Factura Emitida',
-        'plantilla': 'Se ha emitido la factura {folio}.\nCliente: {cliente}\nTotal: ${total:.2f}'
+        'plantilla': 'Se emitió la factura {folio}.\nCliente: {cliente}\nTotal: ${total:,.2f}'
     },
     'preparar_almacen': {
         'titulo': '🏭 Preparar Mercancía',
-        'plantilla': 'Hay mercancía lista para preparar.\nFactura: {folio}\nCliente: {cliente}'
+        'plantilla': 'Hay mercancía por preparar.\nFactura: {folio}\nCliente: {cliente}'
     },
     'listo_reparto': {
         'titulo': '🚚 Listo para Reparto',
@@ -4921,111 +5186,169 @@ MENSAJES_WHATSAPP = {
     },
     'en_camino': {
         'titulo': '🚛 Mercancía en Camino',
-        'plantilla': 'Tu pedido {folio} está en camino.\nProveedor: {proveedor}'
+        'plantilla': 'Tu pedido {folio} va en camino.\nProveedor: {proveedor}'
     },
     'entrega_completada': {
         'titulo': '✅ Entrega Completada',
-        'plantilla': 'La factura {folio} ha sido entregada al cliente {cliente}.'
+        'plantilla': 'La factura {folio} fue entregada a {cliente}.'
     },
     'mercancia_recibida': {
         'titulo': '📦 Mercancía Recibida',
-        'plantilla': 'El cliente ha confirmado la recepción de {folio}.\nTotal: ${total:.2f}'
+        'plantilla': 'El cliente confirmó la recepción de {folio}.\nTotal: ${total:,.2f}'
     },
     'pago_recibido': {
         'titulo': '💰 Pago Recibido',
-        'plantilla': 'Se ha recibido un pago de ${monto:.2f}.\nMétodo: {metodo}'
+        'plantilla': 'Se recibió un pago de ${monto:,.2f}.\nMétodo: {metodo}'
     },
     'cuenta_vencida': {
         'titulo': '⚠️ Cuenta Vencida',
-        'plantilla': 'La cuenta de {cliente} tiene un saldo vencido de ${saldo:.2f}.'
+        'plantilla': '{cliente} tiene un saldo vencido de ${saldo:,.2f}.'
     }
 }
 
 
 def notificar_evento_b2b(empresa_id, rol, tipo_evento, datos):
     """
-    Función helper para enviar notificaciones predefinidas.
-    
-    Ejemplo de uso:
-    notificar_evento_b2b(
-        empresa_id=1,
-        rol='supervisor',
-        tipo_evento='orden_compra_nueva',
-        datos={'folio': 'OC-001', 'total': 5000.00}
-    )
+    Envía un mensaje predefinido. Ejemplo:
+    notificar_evento_b2b(1, 'supervisor', 'orden_compra_nueva', {'folio': 'OC-001', 'total': 5000})
     """
-    if tipo_evento not in MENSAJES_WHATSAPP:
+    config = MENSAJES_WHATSAPP.get(tipo_evento)
+    if not config:
         print(f"⚠️ Tipo de evento desconocido: {tipo_evento}")
         return 0
-    
-    config = MENSAJES_WHATSAPP[tipo_evento]
-    
     try:
-        mensaje = config['plantilla'].format(**datos)
-        titulo = config['titulo']
-        mensaje_completo = f"*{titulo}*\n\n{mensaje}"
-        
-        return notificar_rol_whatsapp(empresa_id, rol, mensaje_completo)
-    except KeyError as e:
-        print(f"❌ Falta dato para mensaje: {e}")
+        mensaje = f"*{config['titulo']}*\n\n{config['plantilla'].format(**datos)}"
+    except (KeyError, ValueError) as e:
+        print(f"❌ Falta dato para mensaje {tipo_evento}: {e}")
         return 0
+    return notificar_rol_whatsapp(empresa_id, rol, mensaje)
+
+
+def _ultimos_envios_whatsapp(empresa_id, limite=20):
+    try:
+        db = conexion_db()
+        cursor = db.cursor(dictionary=True)
+        cursor.execute("""
+            SELECT id, telefono, LEFT(mensaje, 80) AS mensaje, twilio_sid, estado,
+                   error_codigo, error_mensaje, fecha_envio
+            FROM whatsapp_log
+            WHERE empresa_id = %s OR empresa_id IS NULL
+            ORDER BY id DESC
+            LIMIT %s
+        """, (empresa_id, limite))
+        filas = cursor.fetchall()
+        cursor.close()
+        db.close()
+        return filas
+    except Exception as e:
+        print(f"⚠️ No se pudo leer whatsapp_log: {e}")
+        return []
 
 
 # =============================================
-# RUTA PARA PROBAR WHATSAPP
+# PROBAR WHATSAPP (solo admin)
 # =============================================
 
 @app.route('/b2b/test_whatsapp', methods=['GET', 'POST'])
 @require_login
+@require_role('admin')
 def test_whatsapp():
-    """Página para probar envío de WhatsApp"""
     resultado = None
-    
     if request.method == 'POST':
-        telefono = request.form.get('telefono')
-        mensaje = request.form.get('mensaje', 'Mensaje de prueba desde ERP B2B')
-        
-        if enviar_whatsapp(telefono, mensaje):
-            resultado = {'exito': True, 'mensaje': f'Mensaje enviado a {telefono}'}
-        else:
-            resultado = {'exito': False, 'mensaje': 'Error al enviar. Verifica la configuración de Twilio.'}
-    
-    return render_template('b2b/test_whatsapp.html', 
-                          resultado=resultado,
-                          whatsapp_enabled=WHATSAPP_ENABLED)
+        telefono = request.form.get('telefono', '')
+        mensaje = request.form.get('mensaje') or 'Mensaje de prueba desde ERP Yolo'
+        resultado = enviar_whatsapp(telefono, mensaje, empresa_id=g.empresa_id,
+                                    usuario_id=session.get('usuario_id'))
+
+    _, _, remitente = _twilio_config()
+    return render_template('b2b/test_whatsapp.html',
+                           resultado=resultado,
+                           whatsapp_enabled=whatsapp_habilitado(),
+                           remitente=remitente,
+                           es_sandbox=remitente.endswith('+14155238886'),
+                           envios=_ultimos_envios_whatsapp(g.empresa_id))
+
+
+@app.route('/b2b/whatsapp/actualizar_estados', methods=['POST'])
+@require_login
+@require_role('admin')
+def whatsapp_actualizar_estados():
+    """Consulta a Twilio el estado real (entregado/fallido) de los últimos envíos."""
+    sid, token, _ = _twilio_config()
+    if not (sid and token):
+        flash('Twilio no está configurado en el .env', 'warning')
+        return redirect(url_for('test_whatsapp'))
+    try:
+        from twilio.rest import Client
+        from twilio.http.http_client import TwilioHttpClient
+        client = Client(sid, token, http_client=TwilioHttpClient(timeout=10))
+
+        db = conexion_db()
+        cursor = db.cursor(dictionary=True)
+        cursor.execute("""
+            SELECT id, twilio_sid FROM whatsapp_log
+            WHERE twilio_sid IS NOT NULL
+              AND estado IN ('queued', 'accepted', 'sending', 'sent')
+              AND (empresa_id = %s OR empresa_id IS NULL)
+            ORDER BY id DESC LIMIT 30
+        """, (g.empresa_id,))
+        pendientes = cursor.fetchall()
+
+        actualizados = 0
+        for fila in pendientes:
+            m = client.messages(fila['twilio_sid']).fetch()
+            cursor.execute("""
+                UPDATE whatsapp_log
+                SET estado = %s, error_codigo = %s, error_mensaje = %s
+                WHERE id = %s
+            """, (m.status, str(m.error_code) if m.error_code else None,
+                  (m.error_message or '')[:500] or None, fila['id']))
+            actualizados += 1
+
+        db.commit()
+        cursor.close()
+        db.close()
+        flash(f'✅ {actualizados} envío(s) actualizados desde Twilio', 'success')
+    except Exception as e:
+        flash(f'No se pudo consultar Twilio: {e}', 'danger')
+    return redirect(url_for('test_whatsapp'))
 
 
 # =============================================
-# CONFIGURACIÓN DE WHATSAPP POR EMPRESA
+# CONFIGURACIÓN DE WHATSAPP POR EMPRESA (solo admin)
 # =============================================
 
 @app.route('/b2b/configurar_whatsapp', methods=['GET', 'POST'])
 @require_login
+@require_role('admin')
 def configurar_whatsapp_b2b():
-    """Configurar notificaciones WhatsApp por empresa"""
     eid = g.empresa_id
-    
     db = conexion_db()
     cursor = db.cursor(dictionary=True)
-    
+
     if request.method == 'POST':
-        # Actualizar configuración de cada usuario
-        usuario_ids = request.form.getlist('usuario_id[]')
-        
-        for uid in usuario_ids:
-            telefono = request.form.get(f'telefono_{uid}', '')
-            notificar = request.form.get(f'notificar_{uid}') == '1'
-            
+        invalidos = []
+        for uid in request.form.getlist('usuario_id[]'):
+            telefono = (request.form.get(f'telefono_{uid}') or '').strip()
+            notificar = 1 if request.form.get(f'notificar_{uid}') == '1' else 0
+            if telefono and not normalizar_telefono_whatsapp(telefono):
+                invalidos.append(telefono)
+                continue
+            telefono_guardar = ''.join(c for c in telefono if c.isdigit())[-10:] if telefono else ''
             cursor.execute("""
-                UPDATE roles_b2b_empresa 
+                UPDATE roles_b2b_empresa
                 SET telefono_whatsapp = %s, notificar_whatsapp = %s
                 WHERE empresa_id = %s AND usuario_id = %s
-            """, (telefono, 1 if notificar else 0, eid, uid))
-        
+            """, (telefono_guardar, notificar, eid, uid))
         db.commit()
-        flash('✅ Configuración de WhatsApp guardada', 'success')
-    
-    # Obtener usuarios con roles B2B
+        if invalidos:
+            flash(f'⚠️ No se guardaron estos teléfonos por ser inválidos: {", ".join(invalidos)}', 'warning')
+        else:
+            flash('✅ Configuración de WhatsApp guardada', 'success')
+        cursor.close()
+        db.close()
+        return redirect(url_for('configurar_whatsapp_b2b'))
+
     cursor.execute("""
         SELECT u.id, u.nombre, r.telefono_whatsapp, r.notificar_whatsapp,
                r.es_supervisor, r.es_ventas, r.es_cxc, r.es_cxp, r.es_almacen, r.es_reparto
@@ -5035,13 +5358,13 @@ def configurar_whatsapp_b2b():
         ORDER BY u.nombre
     """, (eid,))
     usuarios = cursor.fetchall()
-    
     cursor.close()
     db.close()
-    
-    return render_template('b2b/configurar_whatsapp.html', 
-                          usuarios=usuarios,
-                          whatsapp_enabled=WHATSAPP_ENABLED)
+
+    return render_template('b2b/configurar_whatsapp.html',
+                           usuarios=usuarios,
+                           whatsapp_enabled=whatsapp_habilitado())
+
 
 
 # --- Catálogo PT: helpers ---
@@ -6033,7 +6356,11 @@ def cancelar_ticket(ticket_id):
     conn = conexion_db()
     cur = conn.cursor()
     try:
-        cur.execute("""
+        coordinador = _autofacturacion_caja(eid)
+        if coordinador is not None:
+            coordinador.a.cancelar_en_transaccion(conn, cur, str(ticket_id))
+        else:
+            cur.execute("""
             UPDATE caja_ventas SET cancelada = 1 
             WHERE id = %s AND empresa_id = %s
         """, (ticket_id, eid))
@@ -8500,36 +8827,48 @@ def _debug_listado():
 # =============================================
 # FUNCIONES AUXILIARES DE ALERTAS
 # =============================================
-
-def crear_alerta_b2b(empresa_id, rol_destino, tipo, titulo, mensaje, referencia_tipo=None, referencia_id=None, usuario_id=None):
+def crear_alerta_b2b(empresa_id, rol_destino, tipo, titulo, mensaje, referencia_tipo=None, referencia_id=None, usuario_id=None, enviar_whatsapp_notif=True):
     """
-    Crea una alerta B2B (ON)
-    
+    Crea una alerta B2B (ON) y, si Twilio está configurado, avisa por WhatsApp al rol destino.
+    Si WhatsApp falla, la alerta interna se conserva (nunca se pierde una alerta por Twilio).
+
     Roles: supervisor, ventas, cxc, cxp, almacen, reparto
     Tipos: orden_compra, factura, preparacion, entrega, recepcion, pago
     """
     try:
         db = conexion_db()
         cursor = db.cursor()
-        
+
         cursor.execute("""
             INSERT INTO alertas_b2b 
             (empresa_id, usuario_id, rol_destino, tipo, titulo, mensaje, referencia_tipo, referencia_id, activa)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1)
         """, (empresa_id, usuario_id, rol_destino, tipo, titulo, mensaje, referencia_tipo, referencia_id))
-        
+
         alerta_id = cursor.lastrowid
         db.commit()
         cursor.close()
         db.close()
-        
+
         print(f"✅ ALERTA CREADA: {rol_destino} - {titulo}")
-        return alerta_id
-        
+
     except Exception as e:
         print(f"❌ Error crear alerta: {e}")
         return None
 
+    if enviar_whatsapp_notif and whatsapp_habilitado():
+        try:
+            liga = (os.environ.get('ERP_URL') or '').rstrip('/')
+            texto = f"🔔 *{titulo}*\n\n{mensaje or ''}"
+            texto += f"\n\n👉 {liga}/alertas" if liga else "\n\n📱 Revisa el ERP para más detalles."
+            enviados = notificar_rol_whatsapp(empresa_id, rol_destino, texto, alerta_id=alerta_id)
+            if enviados > 0:
+                registrar_whatsapp_enviado(alerta_id)
+                print(f"📱 WhatsApp aceptado para {enviados} usuario(s) con rol {rol_destino}")
+        except Exception as e:
+            print(f"⚠️ Alerta {alerta_id} creada, pero falló WhatsApp: {e}")
+
+    return alerta_id
 
 def cerrar_alerta_b2b(referencia_tipo, referencia_id, rol_destino=None, empresa_id=None):
     """
@@ -9761,43 +10100,201 @@ def ordenes_por_facturar_b2b():
 # CUENTAS POR COBRAR
 # =============================================
 
+def _hoy_local():
+    """Fecha de hoy en la zona horaria del negocio (el servidor trabaja en UTC)."""
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo('America/Ciudad_Juarez')).date()
+
+def _cliente_b2b_para_empresa(cursor, empresa_vendedora_id, empresa_cliente_id):
+    """Devuelve el id de clientes_b2b para una empresa del grupo; lo crea si no existe."""
+    cursor.execute(
+        "SELECT id FROM clientes_b2b WHERE empresa_id = %s AND empresa_destino_id = %s LIMIT 1",
+        (empresa_vendedora_id, empresa_cliente_id)
+    )
+    fila = cursor.fetchone()
+    if fila:
+        return fila['id']
+    cursor.execute("SELECT nombre, rfc FROM empresas WHERE id = %s", (empresa_cliente_id,))
+    emp = cursor.fetchone() or {}
+    nombre = (emp.get('nombre') or f'Empresa {empresa_cliente_id}').strip()
+    nombre_interno = nombre[:100]
+    cursor.execute(
+        "SELECT id FROM clientes_b2b WHERE empresa_id = %s AND nombre_interno = %s LIMIT 1",
+        (empresa_vendedora_id, nombre_interno)
+    )
+    if cursor.fetchone():
+        nombre_interno = f"{nombre[:90]} ({empresa_cliente_id})"
+    rfc = (emp.get('rfc') or '').strip().upper()[:13] or None
+    cursor.execute(
+        """INSERT INTO clientes_b2b
+           (empresa_id, empresa_destino_id, nombre_interno, razon_social, nombre_comercial, rfc)
+           VALUES (%s, %s, %s, %s, %s, %s)""",
+        (empresa_vendedora_id, empresa_cliente_id, nombre_interno, nombre, nombre, rfc)
+    )
+    return cursor.lastrowid
+
+def registrar_cuenta_por_cobrar(factura_id, empresa_proveedor_id, empresa_cliente_id, total, fecha_vencimiento):
+    """Registra la CxC al confirmar entrega. Si ya existe para esa factura, no la duplica."""
+    import uuid as _uuid
+    db = conexion_db()
+    cursor = db.cursor(dictionary=True)
+    try:
+        cursor.execute("SELECT id FROM cuentas_por_cobrar WHERE factura_b2b_id = %s LIMIT 1", (factura_id,))
+        if cursor.fetchone():
+            cursor.close()
+            db.close()
+            return True
+        cliente_id = _cliente_b2b_para_empresa(cursor, empresa_proveedor_id, empresa_cliente_id)
+        cursor.execute("SELECT folio, fecha_emision FROM facturas_b2b WHERE id = %s", (factura_id,))
+        fac = cursor.fetchone() or {}
+        numero = fac.get('folio') or f"FB-{factura_id}"
+        fecha_doc = fac.get('fecha_emision')
+        if hasattr(fecha_doc, 'date'):
+            fecha_doc = fecha_doc.date()
+        if not fecha_doc:
+            fecha_doc = _hoy_local()
+        fv = fecha_vencimiento
+        if hasattr(fv, 'date'):
+            fv = fv.date()
+        if not fv:
+            fv = fecha_doc
+        cursor.execute(
+            """INSERT INTO cuentas_por_cobrar
+               (empresa_id, cliente_id, factura_b2b_id, tipo_documento, numero_documento,
+                fecha_documento, fecha_vencimiento, monto_original, saldo, estado, folio_intercambio)
+               VALUES (%s, %s, %s, 'nota_venta', %s, %s, %s, %s, %s, 'pendiente', %s)""",
+            (empresa_proveedor_id, cliente_id, factura_id, numero,
+             fecha_doc, fv, total, total, str(_uuid.uuid4()))
+        )
+        db.commit()
+        cursor.close()
+        db.close()
+        return True
+    except Exception as e:
+        print(f"Error registrando CxC: {e}")
+        try:
+            db.rollback()
+            cursor.close()
+            db.close()
+        except Exception:
+            pass
+        return False
+
 @app.route('/b2b/cuentas_por_cobrar')
 @require_login
 def cuentas_por_cobrar_b2b():
-    """Listado de cuentas por cobrar (cartera)"""
+    """Cartera de clientes: documentos, importes, fechas y vencimientos."""
     eid = g.empresa_id
-    
+    hoy = _hoy_local()
+    filtro = request.args.get('filtro', 'todas')
+    q = (request.args.get('q') or '').strip()
+
+    condiciones = ["c.empresa_id = %(eid)s"]
+    params = {'eid': eid, 'hoy': hoy}
+    if filtro == 'vigentes':
+        condiciones.append("c.estado IN ('pendiente','parcial') AND c.fecha_vencimiento >= %(hoy)s")
+    elif filtro == 'vencidas':
+        condiciones.append("c.estado IN ('pendiente','parcial') AND c.fecha_vencimiento < %(hoy)s")
+    elif filtro == 'pagadas':
+        condiciones.append("c.estado = 'pagada'")
+    if q:
+        condiciones.append("(c.numero_documento LIKE %(q)s OR cl.razon_social LIKE %(q)s "
+                           "OR cl.nombre_comercial LIKE %(q)s OR cl.nombre_interno LIKE %(q)s)")
+        params['q'] = f"%{q}%"
+    where = " AND ".join(condiciones)
+
     db = conexion_db()
     cursor = db.cursor(dictionary=True)
-    
-    cursor.execute("""
-        SELECT c.*, e.nombre as cliente_nombre
+    cursor.execute(f"""
+        SELECT c.*, cl.nombre_interno, cl.razon_social, cl.nombre_comercial, cl.rfc
         FROM cuentas_por_cobrar c
-        JOIN empresas e ON e.id = c.empresa_cliente_id
-        WHERE c.empresa_id = %s
-        ORDER BY c.fecha_vencimiento ASC
-    """, (eid,))
+        JOIN clientes_b2b cl ON cl.id = c.cliente_id
+        WHERE {where}
+        ORDER BY c.fecha_vencimiento ASC, c.id DESC
+        LIMIT 500
+    """, params)
     cuentas = cursor.fetchall()
-    
-    # Totales
+
     cursor.execute("""
-        SELECT 
-            SUM(saldo) as total_saldo,
-            SUM(CASE WHEN fecha_vencimiento < CURDATE() THEN saldo ELSE 0 END) as vencido
+        SELECT COALESCE(SUM(saldo), 0) AS total_saldo,
+               COALESCE(SUM(CASE WHEN fecha_vencimiento < %(hoy)s THEN saldo ELSE 0 END), 0) AS vencido,
+               COALESCE(SUM(CASE WHEN fecha_vencimiento BETWEEN %(hoy)s AND DATE_ADD(%(hoy)s, INTERVAL 7 DAY)
+                                 THEN saldo ELSE 0 END), 0) AS por_vencer
         FROM cuentas_por_cobrar
-        WHERE empresa_id = %s AND estado NOT IN ('pagada', 'cancelada')
-    """, (eid,))
+        WHERE empresa_id = %(eid)s AND estado IN ('pendiente','parcial')
+    """, {'eid': eid, 'hoy': hoy})
     totales = cursor.fetchone()
-    
+
+    cursor.execute("""
+        SELECT COALESCE(SUM(b.monto), 0) AS cobrado_mes
+        FROM cobros_cxc b
+        JOIN cuentas_por_cobrar c ON c.id = b.cxc_id
+        WHERE c.empresa_id = %s AND b.fecha_cobro >= %s
+    """, (eid, hoy.replace(day=1)))
+    totales['cobrado_mes'] = cursor.fetchone()['cobrado_mes']
+
     cursor.close()
     db.close()
-    
     return render_template(
         'b2b/cuentas_por_cobrar.html',
-        cuentas=cuentas,
-        totales=totales
+        cuentas=cuentas, totales=totales, filtro=filtro, q=q, hoy=hoy
     )
 
+
+@app.route('/b2b/cuentas_por_cobrar/<int:cxc_id>/cobro', methods=['POST'])
+@require_login
+def cuentas_por_cobrar_cobro(cxc_id):
+    """Registra un cobro (total o abono) contra una cuenta por cobrar."""
+    from decimal import Decimal, InvalidOperation
+    eid = g.empresa_id
+    try:
+        monto = Decimal(str(request.form.get('monto', '0')).replace(',', '')).quantize(Decimal('0.01'))
+    except (InvalidOperation, ValueError):
+        flash('Importe no válido', 'danger')
+        return redirect(url_for('cuentas_por_cobrar_b2b'))
+    try:
+        fecha_cobro = datetime.strptime(request.form.get('fecha_cobro') or '', '%Y-%m-%d').date()
+    except ValueError:
+        fecha_cobro = _hoy_local()
+    forma = (request.form.get('forma_pago') or '').strip()[:30] or None
+    referencia = (request.form.get('referencia') or '').strip()[:100] or None
+
+    db = conexion_db()
+    cursor = db.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            "SELECT id, saldo, estado FROM cuentas_por_cobrar WHERE id = %s AND empresa_id = %s FOR UPDATE",
+            (cxc_id, eid)
+        )
+        c = cursor.fetchone()
+        if not c or c['estado'] in ('pagada', 'cancelada'):
+            db.rollback()
+            flash('La cuenta no existe o ya está cerrada', 'warning')
+        elif monto <= 0 or monto > c['saldo']:
+            db.rollback()
+            flash('El importe debe ser mayor a 0 y no puede exceder el saldo', 'danger')
+        else:
+            nuevo_saldo = c['saldo'] - monto
+            nuevo_estado = 'pagada' if nuevo_saldo <= 0 else 'parcial'
+            cursor.execute(
+                """INSERT INTO cobros_cxc (cxc_id, fecha_cobro, monto, forma_pago, referencia, registrado_por_usuario_id)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                (cxc_id, fecha_cobro, monto, forma, referencia, g.usuario_id)
+            )
+            cursor.execute(
+                "UPDATE cuentas_por_cobrar SET monto_cobrado = monto_cobrado + %s, saldo = %s, estado = %s WHERE id = %s",
+                (monto, nuevo_saldo, nuevo_estado, cxc_id)
+            )
+            db.commit()
+            flash('Cobro registrado', 'success')
+    except Exception as e:
+        db.rollback()
+        print(f"Error registrando cobro CxC: {e}")
+        flash('No se pudo registrar el cobro', 'danger')
+    finally:
+        cursor.close()
+        db.close()
+    return redirect(url_for('cuentas_por_cobrar_b2b'))
 
 # =============================================
 # CUENTAS POR PAGAR
@@ -9839,34 +10336,6 @@ def cuentas_por_pagar_b2b():
         cuentas=cuentas,
         totales=totales
     )
-
-
-def registrar_cuenta_por_cobrar(factura_id, empresa_proveedor_id, empresa_cliente_id, total, fecha_vencimiento):
-    """Registra automáticamente en CxC al confirmar entrega"""
-    db = conexion_db()
-    cursor = db.cursor(dictionary=True)
-    
-    try:
-        # Obtener nombre del cliente
-        cursor.execute("SELECT nombre FROM empresas WHERE id = %s", (empresa_cliente_id,))
-        cliente = cursor.fetchone()
-        
-        cursor.execute("""
-            INSERT INTO cuentas_por_cobrar 
-            (empresa_id, factura_b2b_id, empresa_cliente_id, cliente_nombre,
-             monto_original, saldo, fecha_emision, fecha_vencimiento, estado)
-            VALUES (%s, %s, %s, %s, %s, %s, CURDATE(), %s, 'pendiente')
-        """, (empresa_proveedor_id, factura_id, empresa_cliente_id, 
-              cliente['nombre'] if cliente else '', total, total, fecha_vencimiento))
-        
-        db.commit()
-        cursor.close()
-        db.close()
-        return True
-    except Exception as e:
-        print(f"Error registrando CxC: {e}")
-        return False
-
 
 def registrar_cuenta_por_pagar(factura_id, empresa_cliente_id, empresa_proveedor_id, total, fecha_vencimiento):
     """Registra automáticamente en CxP al confirmar recepción"""
@@ -15221,6 +15690,7 @@ def mercancia():
 
         cursor.execute("""
             SELECT p.id, p.nombre, p.codigo_barras, p.cont_neto,
+                   p.clave_prod_serv, p.clave_unidad, p.objeto_impuesto,
                    u.nombre AS unidad, p.iva, p.ieps,
                    p.catalogo_id, p.producto_base_id,
                    p.minimo_existencia, p.maximo_existencia,
@@ -15429,6 +15899,32 @@ def actualizar_mercancia(id):
         cursor.close()
         conn.close()
     return redirect(url_for('mercancia'))
+
+@app.route('/mercancia/<int:id>/clasificacion-fiscal', methods=['POST'])
+@require_login
+def actualizar_clasificacion_fiscal(id):
+    from services.mercancia_fiscal import guardar_clasificacion
+
+    eid = g.empresa_id
+    if type(eid) is not int or eid <= 0:
+        abort(403)
+    conn = conexion_db()
+    cursor = conn.cursor(dictionary=True, buffered=True)
+    try:
+        guardar_clasificacion(cursor, id, eid, request.form)
+        conn.commit()
+        flash('Clasificacion fiscal guardada. Pendiente de verificacion SAT.', 'warning')
+    except (ValueError, LookupError) as error:
+        conn.rollback()
+        flash(str(error), 'danger')
+    except Exception:
+        conn.rollback()
+        flash('No se pudo guardar la clasificacion fiscal.', 'danger')
+    finally:
+        cursor.close()
+        conn.close()
+    return redirect(url_for('mercancia'))
+
 
 @app.route('/mercancia/<int:id>/eliminar', methods=['POST'])
 @require_login
@@ -16626,66 +17122,42 @@ def api_caja_ventas_listado():
     """
     Devuelve el listado de tickets de caja (caja_ventas).
     Por ahora: últimos 50 tickets, de más reciente a más antiguo.
-    Si el token tiene empresa_id, se filtra por esa empresa.
+    Solo devuelve tickets de la empresa autenticada en el token.
     No muestra tickets cancelados (cancelada = 1).
     """
     user = getattr(request, "api_user", {})
-    empresa_id = user.get("empresa_id", None)
+    empresa_id = user.get("empresa_id") if isinstance(user, dict) else None
+    if type(empresa_id) is not int or empresa_id <= 0:
+        return jsonify({"ok": False, "error": "Empresa autenticada requerida"}), 403
 
     conn = conexion_db()
     cur  = conn.cursor(dictionary=True)
 
-    if empresa_id is None:
-        sql = """
-            SELECT
-                v.id,
-                v.empresa_id,
-                v.turno_id,
-                v.usuario_id,
-                v.folio,
-                v.fecha,
-                v.subtotal,
-                v.iva,
-                v.total,
-                v.metodo_pago,
-                v.estado,
-                v.cliente_nombre,
-                v.efectivo_recibido,
-                v.cambio,
-                v.descuento,
-                v.cancelada
-            FROM caja_ventas v
-            WHERE v.cancelada = 0
-            ORDER BY v.fecha DESC, v.id DESC
-            LIMIT 50
-        """
-        cur.execute(sql)
-    else:
-        sql = """
-            SELECT
-                v.id,
-                v.empresa_id,
-                v.turno_id,
-                v.usuario_id,
-                v.folio,
-                v.fecha,
-                v.subtotal,
-                v.iva,
-                v.total,
-                v.metodo_pago,
-                v.estado,
-                v.cliente_nombre,
-                v.efectivo_recibido,
-                v.cambio,
-                v.descuento,
-                v.cancelada
-            FROM caja_ventas v
-            WHERE v.cancelada = 0
-              AND (v.empresa_id = %s OR v.empresa_id IS NULL)
-            ORDER BY v.fecha DESC, v.id DESC
-            LIMIT 50
-        """
-        cur.execute(sql, (empresa_id,))
+    sql = """
+        SELECT
+            v.id,
+            v.empresa_id,
+            v.turno_id,
+            v.usuario_id,
+            v.folio,
+            v.fecha,
+            v.subtotal,
+            v.iva,
+            v.total,
+            v.metodo_pago,
+            v.estado,
+            v.cliente_nombre,
+            v.efectivo_recibido,
+            v.cambio,
+            v.descuento,
+            v.cancelada
+        FROM caja_ventas v
+        WHERE v.cancelada = 0
+          AND v.empresa_id = %s
+        ORDER BY v.fecha DESC, v.id DESC
+        LIMIT 50
+    """
+    cur.execute(sql, (empresa_id,))
 
     rows = cur.fetchall()
     cur.close()
@@ -17800,63 +18272,39 @@ def api_caja_venta_detalle(venta_id):
     Detalle: caja_ventas_detalle (con nombre de mercancia si existe).
     """
     user = getattr(request, "api_user", {})
-    empresa_id = user.get("empresa_id", None)
+    empresa_id = user.get("empresa_id") if isinstance(user, dict) else None
+    if type(empresa_id) is not int or empresa_id <= 0:
+        return jsonify({"ok": False, "error": "Empresa autenticada requerida"}), 403
 
     conn = conexion_db()
     cur  = conn.cursor(dictionary=True)
 
     # 1) Encabezado del ticket
-    if empresa_id is None:
-        sql_enc = """
-            SELECT
-                v.id,
-                v.empresa_id,
-                v.turno_id,
-                v.usuario_id,
-                v.folio,
-                v.fecha,
-                v.subtotal,
-                v.iva,
-                v.total,
-                v.metodo_pago,
-                v.estado,
-                v.cliente_nombre,
-                v.notas,
-                v.efectivo_recibido,
-                v.cambio,
-                v.descuento,
-                v.cancelada
-            FROM caja_ventas v
-            WHERE v.id = %s
-            LIMIT 1
-        """
-        cur.execute(sql_enc, (venta_id,))
-    else:
-        sql_enc = """
-            SELECT
-                v.id,
-                v.empresa_id,
-                v.turno_id,
-                v.usuario_id,
-                v.folio,
-                v.fecha,
-                v.subtotal,
-                v.iva,
-                v.total,
-                v.metodo_pago,
-                v.estado,
-                v.cliente_nombre,
-                v.notas,
-                v.efectivo_recibido,
-                v.cambio,
-                v.descuento,
-                v.cancelada
-            FROM caja_ventas v
-            WHERE v.id = %s
-              AND (v.empresa_id = %s OR v.empresa_id IS NULL)
-            LIMIT 1
-        """
-        cur.execute(sql_enc, (venta_id, empresa_id))
+    sql_enc = """
+        SELECT
+            v.id,
+            v.empresa_id,
+            v.turno_id,
+            v.usuario_id,
+            v.folio,
+            v.fecha,
+            v.subtotal,
+            v.iva,
+            v.total,
+            v.metodo_pago,
+            v.estado,
+            v.cliente_nombre,
+            v.notas,
+            v.efectivo_recibido,
+            v.cambio,
+            v.descuento,
+            v.cancelada
+        FROM caja_ventas v
+        WHERE v.id = %s
+          AND v.empresa_id = %s
+        LIMIT 1
+    """
+    cur.execute(sql_enc, (venta_id, empresa_id))
 
     encabezado = cur.fetchone()
 
@@ -17880,11 +18328,11 @@ def api_caja_venta_detalle(venta_id):
             d.precio_unitario,
             d.subtotal
         FROM caja_ventas_detalle d
-        LEFT JOIN mercancia m ON m.id = d.mercancia_id
-        WHERE d.venta_id = %s
+        LEFT JOIN mercancia m ON m.id = d.mercancia_id AND m.empresa_id = %s
+        WHERE d.venta_id = %s AND d.empresa_id = %s
         ORDER BY d.id ASC
     """
-    cur.execute(sql_det, (venta_id,))
+    cur.execute(sql_det, (empresa_id, venta_id, empresa_id))
     detalles = cur.fetchall()
 
     cur.close()
