@@ -1,0 +1,20 @@
+<section>
+  <h1>Sucursal fiscal de la empresa</h1>
+  <p>El administrador debe acreditar que todas las ventas de la empresa
+    corresponden a esta ubicacion antes de registrar la sucursal.</p>
+  <form method="post">
+  <input type="hidden" name="csrf_token" value="{{ sucursal_csrf }}">
+  <input type="hidden" name="sucursal_contexto" value="{{ sucursal_contexto }}">
+  <fieldset>
+    <label>Nombre <input name="nombre" maxlength="160" required></label>
+    <label>Domicilio <textarea name="domicilio" maxlength="500" required></textarea></label>
+    <label>Referencia de evidencia administrativa
+      <input name="referencia_evidencia" maxlength="500" required></label>
+    <label><input type="checkbox" name="ubicacion_unica_confirmada" value="si" required>
+      Confirmo una sola ubicacion operativa para esta empresa</label>
+  </fieldset>
+  <button type="submit">Registrar sucursal inmutable</button>
+  </form>
+  <p>Si hay varias ubicaciones, no registre esta confirmacion: se requiere
+    asignacion operativa verificable por caja antes de facturar. Emision desactivada.</p>
+</section>

@@ -1,0 +1,30 @@
+{% extends "sidebar_multitenant.html" %}
+{% block title %}{{ documento.titulo }} — ERP CajaSys{% endblock %}
+{% block content %}
+<section class="container-fluid px-3 px-md-4 py-4" aria-labelledby="titulo-documento">
+  <header class="mb-4">
+    <h1 id="titulo-documento" class="h3 fw-bold mb-3">{{ documento.titulo }}</h1>
+    <div class="d-flex flex-wrap gap-2">
+      <a class="btn btn-outline-secondary" href="{{ url_for('documentacion_tecnica.indice') }}">Volver a Documentación Técnica</a>
+      <a class="btn btn-outline-primary" href="{{ url_for('documentacion_tecnica.consultar', documento_id=documento_id, descargar=1) }}">Descargar DOCX</a>
+    </div>
+  </header>
+  <article class="card border-0 shadow-sm p-4" aria-label="Contenido del documento">
+    {% for bloque in bloques %}
+      {% if bloque.tipo == 'parrafo' %}
+        <p class="text-break" style="white-space: pre-wrap">{{ bloque.texto }}</p>
+      {% elif bloque.tipo == 'tabla' %}
+        <div class="table-responsive">
+          <table class="table table-bordered">
+            <tbody>
+              {% for fila in bloque.filas %}
+              <tr>{% for celda in fila %}<td class="text-break" style="white-space: pre-wrap">{{ celda }}</td>{% endfor %}</tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
+    {% endfor %}
+  </article>
+</section>
+{% endblock %}

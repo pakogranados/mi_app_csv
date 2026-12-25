@@ -1,0 +1,32 @@
+{% extends "sidebar_multitenant.html" %}
+{% block title %}Documentación Técnica — ERP CajaSys{% endblock %}
+{% block content %}
+<section class="container-fluid px-3 px-md-4 py-4" aria-labelledby="titulo-documentacion">
+  <header class="mb-4">
+    <h1 id="titulo-documentacion" class="h3 fw-bold mb-2">Documentación Técnica</h1>
+    <p class="text-muted mb-0">Consulta y descarga la documentación técnica del ERP CajaSys.</p>
+  </header>
+  <div class="card border-0 shadow-sm">
+    <div class="card-header bg-white px-4 py-3">
+      <h2 class="h5 mb-0">Facturación CFDI</h2>
+    </div>
+    <ul class="list-group list-group-flush">
+      {% for documento in documentos %}
+      <li class="list-group-item px-4 py-4">
+        <div class="d-flex flex-column flex-lg-row align-items-lg-center justify-content-between gap-3">
+          <strong class="d-block">{{ documento.titulo }}</strong>
+          {% if documento.disponible %}
+          <div class="d-flex flex-wrap gap-2">
+            <a class="btn btn-primary" href="{{ url_for('documentacion_tecnica.consultar', documento_id=documento.id) }}">Consultar</a>
+            <a class="btn btn-outline-primary" href="{{ url_for('documentacion_tecnica.consultar', documento_id=documento.id, descargar=1) }}">Descargar DOCX</a>
+          </div>
+          {% else %}
+          <span class="text-muted">Pendiente de incorporar el documento autorizado.</span>
+          {% endif %}
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+  </div>
+</section>
+{% endblock %}

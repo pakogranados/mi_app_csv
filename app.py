@@ -279,7 +279,7 @@ def pt_codigos_barras():
             except:
                 p['barcode_img'] = None
 
-    return render_template('inventarios/PT/codigos_barras.html', productos=productos)
+    return render_template('inventarios/pt/codigos_barras.html', productos=productos)
 
 @app.route('/api/mercancia/generar-codigo/<int:mercancia_id>', methods=['POST'])
 @require_login
@@ -7396,7 +7396,7 @@ def pt_catalogo():
         conn.close()
 
     return render_template(
-        "inventarios/PT/pt_catalogo.html",
+        "inventarios/pt/pt_catalogo.html",
         items=items,
         secciones=secciones
     )
@@ -7573,7 +7573,7 @@ def pt_nuevo():
             except: pass
 
     # GET
-    return render_template('inventarios/PT/pt_nuevo.html')
+    return render_template('inventarios/pt/pt_nuevo.html')
 
 @app.get("/apí/inventario/<int:mercancia_id>/movimientos")
 def inventario_movimientos_api(mercancia_id):
@@ -8723,7 +8723,7 @@ def listar_areas():
     areas = cur.fetchall()
     cur.close()
     conn.close()
-    return render_template('inventarios/WIP/areas_list.html', areas=areas)
+    return render_template('inventarios/wip/areas_list.html', areas=areas)
 
 
 # ==================== NUEVA ÁREA ====================
@@ -8746,7 +8746,7 @@ def nueva_area():
         conn.close()
         flash('Área registrada correctamente.', 'success')
         return redirect(url_for('listar_areas'))
-    return render_template('inventarios/WIP/areas_form.html')
+    return render_template('inventarios/wip/areas_form.html')
 
 
 # ==================== EDITAR ÁREA ====================
@@ -8785,7 +8785,7 @@ def editar_area(id):
         flash('Área no encontrada', 'warning')
         return redirect(url_for('listar_areas'))
     
-    return render_template('inventarios/WIP/areas_form.html', area=area)
+    return render_template('inventarios/wip/areas_form.html', area=area)
 
 @app.route('/_routes')
 def _routes():
@@ -11539,7 +11539,7 @@ def ubicaciones_config():
         cursor.close()
         db.close()
     
-    return render_template('inventarios/MP/ubicaciones_config.html', niveles=niveles)  # ✅ CAMBIO AQUÍ
+    return render_template('inventarios/mp/ubicaciones_config.html', niveles=niveles)  # ✅ CAMBIO AQUÍ
 
 @app.after_request
 def no_cache(r):
@@ -13001,7 +13001,7 @@ def crear_produccion():
 #        conn.close()
 
 #    return render_template(
-#        'inventarios/WIP/orden_detalle.html',
+#        'inventarios/wip/orden_detalle.html',
 #        orden=orden,
 #        fases=fases,
 #        materiales=materiales
@@ -13087,7 +13087,7 @@ def crear_produccion():
 #    cur.close()
 #    conn.close()
 
-#    return render_template('inventarios/WIP/orden_nueva.html', productos=productos)
+#    return render_template('inventarios/wip/orden_nueva.html', productos=productos)
 
 
  
@@ -13117,7 +13117,7 @@ def crear_produccion():
 #        cur.close()
 #        conn.close()
 
-#    return render_template('inventarios/WIP/orden_list.html', ordenes=ordenes)
+#    return render_template('inventarios/wip/orden_list.html', ordenes=ordenes)
 
 
     # eid = g.empresa_id
@@ -13142,7 +13142,7 @@ def crear_produccion():
     #     cur.close()
     #     conn.close()
 
-    # return render_template('inventarios/WIP/orden_list.html', ordenes=ordenes)
+    # return render_template('inventarios/wip/orden_list.html', ordenes=ordenes)
 
 
 def costo_promedio_mp(cur, mercancia_id):
@@ -14091,7 +14091,7 @@ def recetas_list():
         cur.close()
         conn.close()
 
-    return render_template('inventarios/PT/recetas_list.html', pts=pts)
+    return render_template('inventarios/pt/recetas_list.html', pts=pts)
 
 
 # ==================== RECETAS PROCESO ====================
@@ -14183,7 +14183,7 @@ def recetas_proceso(pt_id):
         cur.execute("SELECT id, nombre FROM unidades_medida ORDER BY nombre")
         ums = cur.fetchall()
 
-        return render_template('inventarios/PT/recetas_proceso.html',
+        return render_template('inventarios/pt/recetas_proceso.html',
                                pt=pt, proceso=proceso, pasos=pasos,
                                areas=areas, mps=mps, ums=ums)
     finally:
@@ -14399,7 +14399,7 @@ def editar_receta(id):
 
     cur.close()
     conn.close()
-    return render_template('inventarios/PT/recetas_editar.html',
+    return render_template('inventarios/pt/recetas_editar.html',
                            receta=receta, productos=productos, materiales=materiales)
 
 
@@ -14494,7 +14494,7 @@ def productos_terminados():
     cursor.close()
     conn.close()
 
-    return render_template("inventarios/PT/productos_terminados.html", productos=productos)
+    return render_template("inventarios/pt/productos_terminados.html", productos=productos)
 
 @app.route('/inventario/pt')
 @require_login
@@ -14679,7 +14679,7 @@ def pt_editar(id):
         cursor.close()
         conn.close()
     
-    return render_template("inventarios/PT/pt_editar.html", producto=producto)
+    return render_template("inventarios/pt/pt_editar.html", producto=producto)
 
 
 #   VENTAS  #
@@ -16082,7 +16082,7 @@ def catalogo_mp():
     conn.close()
     
     return render_template(
-        'inventarios/MP/catalogo_mp.html',
+        'inventarios/mp/catalogo_mp.html',
         productos=productos,
         unidades=unidades,
         q=q
@@ -16159,7 +16159,7 @@ def catalogo_mp_editar(id):
         flash("Ítem no encontrado", "danger")
         return redirect(url_for('catalogo_mp'))
 
-    return render_template("inventarios/MP/catalogo_mp_editar.html", item=item)
+    return render_template("inventarios/mp/catalogo_mp_editar.html", item=item)
 
 
 @app.post('/catalogo_mp/<int:id>/eliminar')

@@ -1,0 +1,5 @@
+<footer aria-label="Información del ERP" style="padding: 1rem; text-align: center; border-top: 1px solid #e2e8f0;">
+  <small>ERP CajaSys{% if session.get('usuario_id') and session.get('empresa_id') and session.get('rol') == 'admin' %}
+    · <a href="{{ url_for('documentacion_tecnica.indice') }}">Documentación Técnica</a>{% endif %}
+  </small>
+</footer>
